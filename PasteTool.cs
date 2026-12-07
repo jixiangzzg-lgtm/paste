@@ -5,9 +5,12 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
@@ -22,6 +25,9 @@ namespace PasteTool
         public string Source { get; set; }
         public DateTime CreatedUtc { get; set; }
         public bool Pinned { get; set; }
+        public bool Favorite { get; set; }
+        public string Group { get; set; }
+        public string Note { get; set; }
     }
 
     public class AppSettings
@@ -31,6 +37,7 @@ namespace PasteTool
         public string ExcludedApps { get; set; }
         public uint HotkeyModifiers { get; set; }
         public int HotkeyKey { get; set; }
+        public int PreviewFontLevel { get; set; }
 
         public AppSettings()
         {
@@ -39,7 +46,14 @@ namespace PasteTool
             ExcludedApps = "1password,bitwarden,keepass,keepassxc";
             HotkeyModifiers = 0x0002;
             HotkeyKey = (int)Keys.Space;
+            PreviewFontLevel = 1;
         }
+    }
+
+    internal sealed class TranslationResult
+    {
+        public string SourceText { get; set; }
+        public string TranslatedText { get; set; }
     }
 
     internal static class NativeMethods
@@ -64,8 +78,16 @@ namespace PasteTool
         private readonly List<ClipboardEntry> entries = new List<ClipboardEntry>();
         private readonly TextBox search = new TextBox();
         private readonly ComboBox typeFilter = new ComboBox();
+        private readonly ComboBox groupFilter = new ComboBox();
+        private readonly Button favoritesFilter = new Button();
+        private bool showFavorites;
         private readonly ListView list = new ListView();
         private readonly TextBox textPreview = new TextBox();
+        private readonly TextBox translatedPreview = new TextBox();
+        private readonly TextBox compareOriginal = new TextBox();
+        private readonly TextBox compareTranslated = new TextBox();
+        private readonly TabControl previewTabs = new TabControl();
+        private readonly ComboBox previewFontLevel = new ComboBox();
         private readonly Button savePreview = new Button();
         private readonly PictureBox imagePreview = new PictureBox();
         private readonly Label status = new Label();
@@ -81,22 +103,31 @@ namespace PasteTool
         private bool hotkeyRegistered;
         private string previewEntryId;
         private readonly Dictionary<string, string> previewDrafts = new Dictionary<string, string>();
+        private readonly Dictionary<string, TranslationResult> translations = new Dictionary<string, TranslationResult>();
+        private readonly HttpClient translationClient = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
         private bool loadingPreview;
+        private bool translating;
+        private Font previewFont;
 
         public MainForm(System.Threading.EventWaitHandle reopenSignal)
         {
             this.reopenSignal = reopenSignal;
             Text = "PasteTool";
-            Width = 820;
+            Width = 960;
             Height = 550;
-            MinimumSize = new Size(650, 400);
+            MinimumSize = new Size(780, 400);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Microsoft YaHei UI", 9F);
             KeyPreview = true;
             Icon = SystemIcons.Application;
             BuildInterface();
+            ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+            translationClient.DefaultRequestHeaders.UserAgent.ParseAdd("PasteTool/1.0");
             Directory.CreateDirectory(dataDirectory);
             LoadData();
+            RefreshGroupFilter();
+            previewFontLevel.SelectedIndex = Math.Max(0, Math.Min(2, settings.PreviewFontLevel));
+            ApplyPreviewFontSize();
             RefreshList();
             BuildTray();
             captureTimer.Interval = 180;
@@ -168,8 +199,24 @@ namespace PasteTool
             typeFilter.Items.AddRange(new object[] { "全部", "文本", "链接", "图片" });
             typeFilter.SelectedIndex = 0;
             typeFilter.SelectedIndexChanged += (sender, args) => RefreshList();
+            groupFilter.Dock = DockStyle.Right;
+            groupFilter.Width = 135;
+            groupFilter.DropDownStyle = ComboBoxStyle.DropDownList;
+            groupFilter.SelectedIndexChanged += (sender, args) => RefreshList();
+            favoritesFilter.Dock = DockStyle.Right;
+            favoritesFilter.Width = 86;
+            favoritesFilter.Text = "☆ 收藏";
+            favoritesFilter.Click += (sender, args) =>
+            {
+                showFavorites = !showFavorites;
+                favoritesFilter.Text = showFavorites ? "★ 收藏" : "☆ 收藏";
+                favoritesFilter.BackColor = showFavorites ? Color.LightGoldenrodYellow : SystemColors.Control;
+                RefreshList();
+            };
             top.Controls.Add(search);
+            top.Controls.Add(groupFilter);
             top.Controls.Add(typeFilter);
+            top.Controls.Add(favoritesFilter);
 
             list.Dock = DockStyle.Fill;
             list.View = View.Details;
@@ -177,10 +224,32 @@ namespace PasteTool
             list.HideSelection = false;
             list.MultiSelect = false;
             list.Columns.Add("类型", 70);
-            list.Columns.Add("内容", 350);
-            list.Columns.Add("来源", 110);
-            list.Columns.Add("时间", 125);
+            list.Columns.Add("内容", 195);
+            list.Columns.Add("备注", 105);
+            list.Columns.Add("分组", 75);
+            list.Columns.Add("来源", 80);
+            list.Columns.Add("时间", 90);
             list.SelectedIndexChanged += (sender, args) => RefreshPreview();
+            var listMenu = new ContextMenuStrip();
+            var translateItem = listMenu.Items.Add("英译中 (T)", null, (sender, args) => TranslateSelected());
+            var favoriteItem = listMenu.Items.Add("收藏/取消收藏", null, (sender, args) => ToggleFavorite());
+            var groupItem = listMenu.Items.Add("设置分组", null, (sender, args) => SetGroup());
+            var noteItem = listMenu.Items.Add("编辑备注", null, (sender, args) => EditNote());
+            listMenu.Opening += (sender, args) =>
+            {
+                var entry = SelectedEntry();
+                translateItem.Enabled = !translating && entry != null && entry.Type != "图片";
+                favoriteItem.Enabled = entry != null;
+                groupItem.Enabled = entry != null;
+                noteItem.Enabled = entry != null && entry.Type != "图片";
+            };
+            list.ContextMenuStrip = listMenu;
+            list.MouseDown += (sender, args) =>
+            {
+                if (args.Button != MouseButtons.Right) return;
+                var row = list.GetItemAt(args.X, args.Y);
+                if (row != null) row.Selected = true;
+            };
             list.MouseDoubleClick += (sender, args) =>
             {
                 if (args.Button != MouseButtons.Left) return;
@@ -193,10 +262,25 @@ namespace PasteTool
             {
                 if (args.KeyCode == Keys.Enter) { PasteSelected(); args.SuppressKeyPress = true; }
                 if (args.KeyCode == Keys.Delete) { DeleteSelected(); args.SuppressKeyPress = true; }
+                if (args.KeyCode == Keys.T && args.Modifiers == Keys.None) { TranslateSelected(); args.SuppressKeyPress = true; }
             };
 
             var preview = new Panel { Dock = DockStyle.Fill, Padding = new Padding(10) };
-            var title = new Label { Dock = DockStyle.Top, Height = 28, Text = "预览", Font = new Font(Font, FontStyle.Bold) };
+            var toolbar = new Panel { Dock = DockStyle.Top, Height = 32 };
+            var title = new Label { Dock = DockStyle.Fill, Text = "预览", TextAlign = ContentAlignment.MiddleLeft, Font = new Font(Font, FontStyle.Bold) };
+            previewFontLevel.Dock = DockStyle.Right;
+            previewFontLevel.Width = 90;
+            previewFontLevel.DropDownStyle = ComboBoxStyle.DropDownList;
+            previewFontLevel.Items.AddRange(new object[] { "小", "中", "大" });
+            previewFontLevel.SelectedIndexChanged += (sender, args) =>
+            {
+                if (previewFontLevel.SelectedIndex < 0) return;
+                ApplyPreviewFontSize();
+                settings.PreviewFontLevel = previewFontLevel.SelectedIndex;
+                SaveSettings();
+            };
+            toolbar.Controls.Add(title);
+            toolbar.Controls.Add(previewFontLevel);
             textPreview.Dock = DockStyle.Fill;
             textPreview.Multiline = true;
             textPreview.ScrollBars = ScrollBars.Vertical;
@@ -204,6 +288,7 @@ namespace PasteTool
             {
                 if (loadingPreview || previewEntryId == null) return;
                 previewDrafts[previewEntryId] = textPreview.Text;
+                UpdateTranslationViews(SelectedEntry());
                 UpdateSaveButton();
             };
             savePreview.Text = "保存修改";
@@ -213,19 +298,53 @@ namespace PasteTool
             imagePreview.Dock = DockStyle.Fill;
             imagePreview.SizeMode = PictureBoxSizeMode.Zoom;
             imagePreview.Visible = false;
-            preview.Controls.Add(textPreview);
+            previewTabs.Dock = DockStyle.Fill;
+            var originalPage = new TabPage("原文");
+            var translationPage = new TabPage("翻译");
+            var comparisonPage = new TabPage("对比");
+            originalPage.Controls.Add(textPreview);
+            translatedPreview.Dock = DockStyle.Fill;
+            translatedPreview.Multiline = true;
+            translatedPreview.ReadOnly = true;
+            translatedPreview.ScrollBars = ScrollBars.Vertical;
+            translationPage.Controls.Add(translatedPreview);
+            var comparison = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterWidth = 6, Panel1MinSize = 80, Panel2MinSize = 80 };
+            compareOriginal.Dock = DockStyle.Fill;
+            compareOriginal.Multiline = true;
+            compareOriginal.ReadOnly = true;
+            compareOriginal.ScrollBars = ScrollBars.Vertical;
+            compareTranslated.Dock = DockStyle.Fill;
+            compareTranslated.Multiline = true;
+            compareTranslated.ReadOnly = true;
+            compareTranslated.ScrollBars = ScrollBars.Vertical;
+            comparison.Panel1.Controls.Add(compareOriginal);
+            comparison.Panel2.Controls.Add(compareTranslated);
+            comparisonPage.Controls.Add(comparison);
+            previewTabs.TabPages.Add(originalPage);
+            previewTabs.TabPages.Add(translationPage);
+            previewTabs.TabPages.Add(comparisonPage);
+            previewTabs.SelectedIndexChanged += (sender, args) =>
+            {
+                UpdateSaveButton();
+                if (previewTabs.SelectedIndex == 1) TranslateSelected();
+            };
+            preview.Controls.Add(previewTabs);
             preview.Controls.Add(imagePreview);
             preview.Controls.Add(savePreview);
-            preview.Controls.Add(title);
+            preview.Controls.Add(toolbar);
 
-            var split = new SplitContainer { Dock = DockStyle.Fill, Width = 790, Orientation = Orientation.Vertical, SplitterWidth = 6, Panel1MinSize = 230, Panel2MinSize = 180 };
+            var split = new SplitContainer { Dock = DockStyle.Fill, Width = 930, Orientation = Orientation.Vertical, SplitterWidth = 6, Panel1MinSize = 330, Panel2MinSize = 220 };
             split.Panel1.Controls.Add(list);
             split.Panel2.Controls.Add(preview);
-            split.SplitterDistance = 520;
+            split.SplitterDistance = 620;
 
             var bottom = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 44, Padding = new Padding(8, 5, 0, 0) };
             AddButton(bottom, "粘贴", (sender, args) => PasteSelected());
             AddButton(bottom, "置顶/取消", (sender, args) => TogglePin());
+            AddButton(bottom, "收藏/取消", (sender, args) => ToggleFavorite());
+            AddButton(bottom, "分组", (sender, args) => SetGroup());
+            AddButton(bottom, "备注", (sender, args) => EditNote());
+            AddButton(bottom, "新建文字", (sender, args) => AddTextEntry());
             AddButton(bottom, "删除", (sender, args) => DeleteSelected());
             AddButton(bottom, "设置", (sender, args) => OpenSettings());
             status.AutoSize = true;
@@ -278,6 +397,8 @@ namespace PasteTool
             tray.Dispose();
             reopenTimer.Stop();
             reopenTimer.Dispose();
+            translationClient.Dispose();
+            if (previewFont != null) previewFont.Dispose();
             imagePreview.Image = null;
         }
 
@@ -334,6 +455,7 @@ namespace PasteTool
                 else entries.Add(entry);
                 PruneHistory();
                 SaveHistory();
+                RefreshGroupFilter();
                 RefreshList();
             }
             catch (ExternalException) { RetryCapture(); }
@@ -358,7 +480,7 @@ namespace PasteTool
 
         private void RefreshList()
         {
-            if (list == null || typeFilter.SelectedIndex < 0) return;
+            if (list == null || typeFilter.SelectedIndex < 0 || groupFilter.SelectedIndex < 0) return;
             var selected = list.SelectedItems.Count == 0 ? null : ((ClipboardEntry)list.SelectedItems[0].Tag).Id;
             list.BeginUpdate();
             list.Items.Clear();
@@ -366,11 +488,15 @@ namespace PasteTool
             foreach (var entry in entries.OrderByDescending(item => item.Pinned).ThenByDescending(item => item.CreatedUtc))
             {
                 if (typeFilter.SelectedIndex != 0 && entry.Type != typeFilter.Text) continue;
-                if (query.Length > 0 && (entry.Text ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0 && (entry.Source ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                if (showFavorites && !entry.Favorite) continue;
+                if (groupFilter.SelectedIndex > 0 && !string.Equals(entry.Group, groupFilter.Text, StringComparison.OrdinalIgnoreCase)) continue;
+                if (query.Length > 0 && (entry.Text ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0 && (entry.Note ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0 && (entry.Source ?? "").IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0) continue;
                 var preview = (entry.Text ?? "").Replace('\r', ' ').Replace('\n', ' ');
                 if (preview.Length > 120) preview = preview.Substring(0, 120) + "…";
-                var row = new ListViewItem(entry.Pinned ? "★ " + entry.Type : entry.Type);
+                var row = new ListViewItem((entry.Pinned ? "↑" : "") + (entry.Favorite ? "★" : "") + entry.Type);
                 row.SubItems.Add(preview);
+                row.SubItems.Add(entry.Note ?? "");
+                row.SubItems.Add(entry.Group ?? "");
                 row.SubItems.Add(entry.Source ?? "");
                 row.SubItems.Add(entry.CreatedUtc.ToLocalTime().ToString("MM-dd HH:mm"));
                 row.Tag = entry;
@@ -380,6 +506,18 @@ namespace PasteTool
             list.EndUpdate();
             UpdateStatus();
             RefreshPreview();
+        }
+
+        private void RefreshGroupFilter()
+        {
+            var previous = groupFilter.SelectedItem as string ?? "全部分组";
+            groupFilter.BeginUpdate();
+            groupFilter.Items.Clear();
+            groupFilter.Items.Add("全部分组");
+            foreach (var group in entries.Select(item => item.Group).Where(value => !string.IsNullOrWhiteSpace(value)).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(value => value)) groupFilter.Items.Add(group);
+            groupFilter.SelectedIndex = groupFilter.Items.IndexOf(previous);
+            if (groupFilter.SelectedIndex < 0) groupFilter.SelectedIndex = 0;
+            groupFilter.EndUpdate();
         }
 
         private void UpdateStatus()
@@ -395,14 +533,17 @@ namespace PasteTool
         private void RefreshPreview()
         {
             var entry = SelectedEntry();
+            var changedEntry = previewEntryId != (entry == null ? null : entry.Id);
             previewEntryId = entry == null ? null : entry.Id;
             if (imagePreview.Image != null) { var old = imagePreview.Image; imagePreview.Image = null; old.Dispose(); }
             imagePreview.Visible = entry != null && entry.Type == "图片";
-            textPreview.Visible = !imagePreview.Visible;
+            previewTabs.Visible = !imagePreview.Visible;
             loadingPreview = true;
             textPreview.ReadOnly = entry == null;
-            textPreview.Text = entry == null ? "选择一条记录查看内容" : previewDrafts.ContainsKey(entry.Id) ? previewDrafts[entry.Id] : entry.Text;
+            textPreview.Text = entry == null ? "选择一条记录查看内容" : PreviewText(entry);
             loadingPreview = false;
+            UpdateTranslationViews(entry);
+            if (changedEntry) previewTabs.SelectedIndex = 0;
             UpdateSaveButton();
             if (imagePreview.Visible && File.Exists(entry.ImageFile))
             {
@@ -413,8 +554,44 @@ namespace PasteTool
         private void UpdateSaveButton()
         {
             var entry = SelectedEntry();
-            savePreview.Visible = entry != null && entry.Type != "图片";
+            savePreview.Visible = entry != null && entry.Type != "图片" && previewTabs.SelectedIndex == 0;
             savePreview.Enabled = entry != null && previewDrafts.ContainsKey(entry.Id) && previewDrafts[entry.Id] != entry.Text;
+        }
+
+        private string PreviewText(ClipboardEntry entry)
+        {
+            return previewDrafts.ContainsKey(entry.Id) ? previewDrafts[entry.Id] : entry.Text;
+        }
+
+        private void ApplyPreviewFontSize()
+        {
+            var sizes = new[] { 10F, 13F, 16F };
+            var level = Math.Max(0, Math.Min(2, previewFontLevel.SelectedIndex));
+            var oldFont = previewFont;
+            previewFont = new Font(Font.FontFamily, sizes[level]);
+            textPreview.Font = previewFont;
+            translatedPreview.Font = previewFont;
+            compareOriginal.Font = previewFont;
+            compareTranslated.Font = previewFont;
+            if (oldFont != null) oldFont.Dispose();
+        }
+
+        private void UpdateTranslationViews(ClipboardEntry entry)
+        {
+            if (entry == null || entry.Type == "图片")
+            {
+                translatedPreview.Text = "选择一条文本记录后翻译";
+                compareOriginal.Clear();
+                compareTranslated.Clear();
+                return;
+            }
+            var source = PreviewText(entry);
+            TranslationResult result;
+            var translated = translations.TryGetValue(entry.Id, out result) && result.SourceText == source
+                ? result.TranslatedText : "尚无当前原文的译文，请右击条目选择“英译中”或按 T。";
+            translatedPreview.Text = translated;
+            compareOriginal.Text = source;
+            compareTranslated.Text = translated;
         }
 
         private void SavePreview()
@@ -433,13 +610,101 @@ namespace PasteTool
                 return;
             }
             previewDrafts.Remove(entry.Id);
+            translations.Remove(entry.Id);
             entry.Text = edited;
             entry.Type = Uri.IsWellFormedUriString(edited.Trim(), UriKind.Absolute) ? "链接" : "文本";
             entry.Id = Hash(Encoding.UTF8.GetBytes(edited));
             var duplicate = entries.FirstOrDefault(item => item != entry && item.Id == entry.Id);
-            if (duplicate != null) entries.Remove(duplicate);
+            if (duplicate != null)
+            {
+                entry.Favorite |= duplicate.Favorite;
+                entry.Pinned |= duplicate.Pinned;
+                if (string.IsNullOrWhiteSpace(entry.Group)) entry.Group = duplicate.Group;
+                if (string.IsNullOrWhiteSpace(entry.Note)) entry.Note = duplicate.Note;
+                entries.Remove(duplicate);
+            }
             SaveHistory();
+            RefreshGroupFilter();
             RefreshList();
+        }
+
+        private async void TranslateSelected()
+        {
+            var entry = SelectedEntry();
+            if (translating || entry == null || entry.Type == "图片") return;
+            var source = PreviewText(entry);
+            if (string.IsNullOrWhiteSpace(source)) return;
+            if (source.Length > 5000)
+            {
+                MessageBox.Show(this, "单次翻译最多支持 5000 个字符。", "PasteTool", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            TranslationResult cached;
+            if (translations.TryGetValue(entry.Id, out cached) && cached.SourceText == source)
+            {
+                previewTabs.SelectedIndex = 1;
+                return;
+            }
+            translating = true;
+            status.Text = "翻译中…";
+            translatedPreview.Text = "翻译中…";
+            compareTranslated.Text = "翻译中…";
+            try
+            {
+                var translated = await TranslateTextAsync(source);
+                translations[entry.Id] = new TranslationResult { SourceText = source, TranslatedText = translated };
+                if (SelectedEntry() == entry && PreviewText(entry) == source)
+                {
+                    UpdateTranslationViews(entry);
+                    previewTabs.SelectedIndex = 1;
+                    status.Text = "翻译完成";
+                }
+                else UpdateStatus();
+            }
+            catch (Exception exception)
+            {
+                LogError(exception);
+                status.Text = "翻译失败";
+                if (SelectedEntry() == entry) UpdateTranslationViews(entry);
+                MessageBox.Show(this, "翻译失败，请检查网络连接或稍后重试。", "PasteTool", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally { translating = false; }
+        }
+
+        private async Task<string> TranslateTextAsync(string source)
+        {
+            var translated = new StringBuilder();
+            foreach (var chunk in SplitTranslationChunks(source))
+            {
+                var url = "https://api.mymemory.translated.net/get?q=" + Uri.EscapeDataString(chunk) + "&langpair=en%7Czh-CN";
+                var json = await translationClient.GetStringAsync(url);
+                var response = serializer.DeserializeObject(json) as Dictionary<string, object>;
+                if (response == null || !response.ContainsKey("responseStatus") || Convert.ToInt32(response["responseStatus"]) != 200)
+                    throw new InvalidOperationException("Translation service rejected the request.");
+                var data = response["responseData"] as Dictionary<string, object>;
+                if (data == null || !data.ContainsKey("translatedText"))
+                    throw new InvalidOperationException("Translation service returned no text.");
+                if (translated.Length > 0) translated.Append(' ');
+                translated.Append(WebUtility.HtmlDecode(Convert.ToString(data["translatedText"])));
+            }
+            return translated.ToString();
+        }
+
+        private static IEnumerable<string> SplitTranslationChunks(string source)
+        {
+            var offset = 0;
+            while (offset < source.Length)
+            {
+                var length = Math.Min(450, source.Length - offset);
+                while (Encoding.UTF8.GetByteCount(source.Substring(offset, length)) > 450) length--;
+                if (offset + length < source.Length)
+                {
+                    var boundary = source.LastIndexOfAny(new[] { ' ', '\r', '\n', '\t' }, offset + length - 1, length);
+                    if (boundary > offset + length / 2) length = boundary - offset + 1;
+                }
+                yield return source.Substring(offset, length);
+                offset += length;
+            }
         }
 
         private void PasteSelected()
@@ -497,6 +762,105 @@ namespace PasteTool
             RefreshList();
         }
 
+        private void ToggleFavorite()
+        {
+            var entry = SelectedEntry();
+            if (entry == null) return;
+            entry.Favorite = !entry.Favorite;
+            SaveHistory();
+            RefreshList();
+        }
+
+        private void EditNote()
+        {
+            var entry = SelectedEntry();
+            if (entry == null || entry.Type == "图片") return;
+            using (var dialog = new Form { Text = "编辑备注", Width = 440, Height = 230, StartPosition = FormStartPosition.CenterParent, Font = Font })
+            {
+                dialog.Controls.Add(new Label { Left = 16, Top = 14, Width = 390, Text = "备注仅用于查找和说明，不会随内容粘贴" });
+                var note = new TextBox { Left = 16, Top = 42, Width = 390, Height = 105, Multiline = true, ScrollBars = ScrollBars.Vertical, MaxLength = 1000, Text = entry.Note ?? "" };
+                var save = new Button { Text = "保存", Left = 316, Top = 155, Width = 90, DialogResult = DialogResult.OK };
+                dialog.Controls.Add(note);
+                dialog.Controls.Add(save);
+                dialog.AcceptButton = save;
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                entry.Note = note.Text.Trim();
+                SaveHistory();
+                RefreshList();
+            }
+        }
+
+        private void SetGroup()
+        {
+            var entry = SelectedEntry();
+            if (entry == null) return;
+            using (var dialog = new Form { Text = "设置分组", Width = 360, Height = 180, StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false, Font = Font })
+            {
+                dialog.Controls.Add(new Label { Left = 16, Top = 16, Width = 310, Text = "选择现有分组或输入新名称；留空表示移出分组" });
+                var group = new ComboBox { Left = 16, Top = 45, Width = 310, Text = entry.Group ?? "", MaxLength = 40 };
+                group.Items.AddRange(entries.Select(item => item.Group).Where(value => !string.IsNullOrWhiteSpace(value)).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(value => value).Cast<object>().ToArray());
+                var save = new Button { Text = "保存", Left = 236, Top = 85, Width = 90, DialogResult = DialogResult.OK };
+                dialog.Controls.Add(group);
+                dialog.Controls.Add(save);
+                dialog.AcceptButton = save;
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                var name = group.Text.Trim();
+                if (name == "全部分组")
+                {
+                    MessageBox.Show(this, "该名称为内置筛选，请使用其他分组名。", "PasteTool");
+                    return;
+                }
+                entry.Group = name;
+                SaveHistory();
+                RefreshGroupFilter();
+                RefreshList();
+            }
+        }
+
+        private void AddTextEntry()
+        {
+            using (var dialog = new Form { Text = "新建常用文字", Width = 480, Height = 405, StartPosition = FormStartPosition.CenterParent, Font = Font })
+            {
+                var content = new TextBox { Left = 12, Top = 12, Width = 440, Height = 210, Multiline = true, ScrollBars = ScrollBars.Vertical, MaxLength = 1000000 };
+                var group = new ComboBox { Left = 70, Top = 237, Width = 240, MaxLength = 40 };
+                group.Items.AddRange(entries.Select(item => item.Group).Where(value => !string.IsNullOrWhiteSpace(value)).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(value => value).Cast<object>().ToArray());
+                var note = new TextBox { Left = 70, Top = 272, Width = 380, Height = 55, Multiline = true, MaxLength = 1000 };
+                var save = new Button { Text = "收藏并保存", Left = 330, Top = 335, Width = 120, DialogResult = DialogResult.OK };
+                dialog.Controls.Add(content);
+                dialog.Controls.Add(new Label { Left = 12, Top = 240, Width = 52, Text = "分组" });
+                dialog.Controls.Add(group);
+                dialog.Controls.Add(new Label { Left = 12, Top = 275, Width = 52, Text = "备注" });
+                dialog.Controls.Add(note);
+                dialog.Controls.Add(save);
+                dialog.AcceptButton = save;
+                if (dialog.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(content.Text)) return;
+                var groupName = group.Text.Trim();
+                if (groupName == "全部分组")
+                {
+                    MessageBox.Show(this, "该名称为内置筛选，请使用其他分组名。", "PasteTool");
+                    return;
+                }
+                var contentText = content.Text;
+                var id = Hash(Encoding.UTF8.GetBytes(contentText));
+                var entry = entries.FirstOrDefault(item => item.Id == id);
+                if (entry == null)
+                {
+                    entry = new ClipboardEntry { Id = id, Type = Uri.IsWellFormedUriString(contentText.Trim(), UriKind.Absolute) ? "链接" : "文本", Text = contentText, Source = "手动创建", CreatedUtc = DateTime.UtcNow };
+                    entries.Add(entry);
+                }
+                entry.Favorite = true;
+                if (groupName.Length > 0) entry.Group = groupName;
+                if (note.Text.Trim().Length > 0) entry.Note = note.Text.Trim();
+                SaveHistory();
+                RefreshGroupFilter();
+                groupFilter.SelectedItem = groupName.Length > 0 ? groupName : "全部分组";
+                showFavorites = true;
+                favoritesFilter.Text = "★ 收藏";
+                favoritesFilter.BackColor = Color.LightGoldenrodYellow;
+                RefreshList();
+            }
+        }
+
         private void DeleteSelected()
         {
             var entry = SelectedEntry();
@@ -505,29 +869,32 @@ namespace PasteTool
             previewDrafts.Remove(entry.Id);
             DeleteImageIfUnused(entry);
             SaveHistory();
+            RefreshGroupFilter();
             RefreshList();
         }
 
         private void ClearHistory()
         {
-            if (MessageBox.Show("删除所有未置顶的历史记录？", "PasteTool", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-            foreach (var entry in entries.Where(item => !item.Pinned).ToList()) { entries.Remove(entry); DeleteImageIfUnused(entry); }
+            if (MessageBox.Show("删除所有未置顶、未收藏的历史记录？", "PasteTool", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            foreach (var entry in entries.Where(item => !item.Pinned && !item.Favorite).ToList()) { entries.Remove(entry); DeleteImageIfUnused(entry); }
             SaveHistory();
+            RefreshGroupFilter();
             RefreshList();
         }
 
         private void ClearAllHistory()
         {
-            if (MessageBox.Show("删除全部历史记录，包括置顶内容？", "PasteTool", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            if (MessageBox.Show("手动删除全部历史记录，包括收藏和置顶内容？此操作无法撤销。", "PasteTool", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
             foreach (var entry in entries.ToList()) { entries.Remove(entry); DeleteImageIfUnused(entry); }
             SaveHistory();
+            RefreshGroupFilter();
             RefreshList();
         }
 
         private void PruneHistory()
         {
-            var expired = entries.Where(item => !item.Pinned && item.CreatedUtc < DateTime.UtcNow.AddDays(-settings.RetentionDays)).ToList();
-            var excess = entries.Where(item => !item.Pinned).OrderByDescending(item => item.CreatedUtc).Skip(settings.MaxItems).ToList();
+            var expired = entries.Where(item => !item.Pinned && !item.Favorite && item.CreatedUtc < DateTime.UtcNow.AddDays(-settings.RetentionDays)).ToList();
+            var excess = entries.Where(item => !item.Pinned && !item.Favorite).OrderByDescending(item => item.CreatedUtc).Skip(settings.MaxItems).ToList();
             foreach (var entry in expired.Concat(excess).Distinct()) { entries.Remove(entry); DeleteImageIfUnused(entry); }
         }
 
